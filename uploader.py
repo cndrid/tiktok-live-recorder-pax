@@ -381,8 +381,14 @@ def merge_fragments(paths):
         inputs += ["-i", str(r)]
     # Normalize timebase/SAR/timestamps per input: raw FLV fragments can
     # carry mismatched timebases that break plain concat.
+    # Normalize size too: fragments of one session can switch resolution
+    # mid-live (observed 720x1280 -> 640x1280, 2027-01-01), which the
+    # concat filter rejects. Scale all to the first fragment's size.
+    first_meta = probe_metadata(remuxed[0])
+    tw = int(first_meta.get("width") or 720)
+    th = int(first_meta.get("height") or 1280)
     filt = "".join(
-        f"[{i}:v]settb=AVTB,setsar=1[v{i}];"
+        f"[{i}:v]scale={tw}:{th}:flags=lanczos,settb=AVTB,setsar=1,fps=30[v{i}];"
         f"[{i}:a]aresample=async=1:first_pts=0[a{i}];"
         for i in range(len(remuxed))) + \
         "".join(f"[v{i}][a{i}]" for i in range(len(remuxed))) + \
