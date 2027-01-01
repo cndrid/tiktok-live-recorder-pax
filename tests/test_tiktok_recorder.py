@@ -798,3 +798,171 @@ def test_recorder_loads_without_telethon():
     # telethon is only needed for -telegram (#502).
     code = "import sys; sys.modules['telethon'] = None; import core.tiktok_recorder"
     subprocess.run([sys.executable, "-c", code], cwd=SRC, check=True)
+
+
+def test_reconnect_preserves_flv_header_for_stitcher(monkeypatch, tmp_path):
+    flv_header = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00"
+    payload = flv_header + b"A" * 4096
+
+    class TwoConnectionFlvAPI(FakeRecordingTikTokAPI):
+        def download_flv_stream(self, live_url):
+            self.flv_downloads.append(live_url)
+            yield payload
+
+    fake_api = TwoConnectionFlvAPI(
+        ["https://cdn.example/live.flv"], [True, True, False]
+    )
+    recorder, converted = _manual_recorder(monkeypatch, tmp_path, fake_api)
+
+    recorder.start_recording("creator", "123")
+
+    assert len(fake_api.flv_downloads) == 2
+    raw = Path(converted[0]).read_bytes()
+    assert raw == payload + payload
+    assert raw.count(flv_header) == 2
+
+
+def test_automatic_mode_ignores_single_offline_false_negative(monkeypatch, tmp_path):
+    fake_api = FakeRecordingTikTokAPI(
+        ["https://cdn.example/live.flv"],
+        # Live -> false negative -> live again -> confirmed offline (2x False)
+        [True, False, True, False, False],
+    )
+    recorder = TikTokRecorder(
+        RecorderConfig(mode=Mode.AUTOMATIC, user="creator", cookies={}, output=str(tmp_path))
+    )
+    recorder.tiktok = fake_api
+    waits = []
+    monkeypatch.setattr(tiktok_recorder.time, "sleep", waits.append)
+    converted = []
+    monkeypatch.setattr(
+        VideoManagement,
+        "convert_to_mp4",
+        lambda file, bitrate, ffmpeg_path: converted.append(file),
+    )
+
+    recorder.start_recording("creator", "123")
+
+    assert len(fake_api.flv_downloads) == 2
+    assert 5 in waits
+    assert len(converted) == 1
+    assert Path(converted[0]).stat().st_size == 2 * 4096
+
+
+def test_clean_server_close_refreshes_url_preserving_protocol(monkeypatch, tmp_path):
+    class RefreshingAPI(FakeRecordingTikTokAPI):
+        def __init__(self):
+            super().__init__(["https://cdn.example/a.flv"], [True, True, False])
+            self.candidate_calls = 0
+
+        def get_live_url_candidates(self, room_id, user=None):
+            self.candidate_calls += 1
+            if self.candidate_calls == 1:
+                return ["https://cdn.example/a.flv"]
+            # HLS appears first, FLV second: must keep FLV!
+            return ["https://cdn.example/b.m3u8", "https://cdn.example/b.flv"]
+
+    fake_api = RefreshingAPI()
+    recorder, _ = _manual_recorder(monkeypatch, tmp_path, fake_api)
+
+    recorder.start_recording("creator", "123")
+
+    assert fake_api.flv_downloads == [
+        "https://cdn.example/a.flv",
+        "https://cdn.example/b.flv",
+    ]
+
+
+def test_network_hiccup_never_switches_flv_to_hls(monkeypatch, tmp_path):
+    class FlvToHlsHiccupAPI(FakeRecordingTikTokAPI):
+        def __init__(self):
+            super().__init__(["https://cdn.example/a.flv"], [True, True, False])
+            self.candidate_calls = 0
+            self.attempt = 0
+
+        def get_live_url_candidates(self, room_id, user=None):
+            self.candidate_calls += 1
+            if self.candidate_calls == 1:
+                return ["https://cdn.example/a.flv"]
+            # Only HLS returned on refresh: must stay on FLV URL, never mix MPEG-TS into FLV.
+            return ["https://cdn.example/only.m3u8"]
+
+        def download_flv_stream(self, live_url):
+            self.flv_downloads.append(live_url)
+            self.attempt += 1
+            yield b"F" * 4096
+            if self.attempt == 1:
+                raise CurlTimeout("curl: (28) timed out")
+
+    fake_api = FlvToHlsHiccupAPI()
+    recorder, _ = _manual_recorder(monkeypatch, tmp_path, fake_api)
+    monkeypatch.setattr(tiktok_recorder.time, "sleep", lambda s: None)
+    monkeypatch.setattr(
+        VideoManagement,
+        "download_hls_stream",
+        lambda *args, **kwargs: pytest.fail("Must not switch open FLV file to HLS"),
+    )
+
+    recorder.start_recording("creator", "123")
+
+    assert fake_api.flv_downloads == [
+        "https://cdn.example/a.flv",
+        "https://cdn.example/a.flv",
+    ]
+
+
+def test_zero_byte_timeout_does_not_eat_duration_quota(monkeypatch, tmp_path):
+    clock = [0.0]
+    monkeypatch.setattr(tiktok_recorder.time, "time", lambda: clock[0])
+    monkeypatch.setattr(tiktok_recorder.time, "sleep", lambda s: None)
+
+    class StallThenStreamAPI(FakeRecordingTikTokAPI):
+        def __init__(self):
+            super().__init__(["https://cdn.example/a.flv"], [True, True, False])
+            self.attempt = 0
+
+        def download_flv_stream(self, live_url):
+            self.flv_downloads.append(live_url)
+            self.attempt += 1
+            if self.attempt == 1:
+                # 15s read timeout with zero chunks received
+                clock[0] += 15.0
+                raise CurlTimeout("curl: (28) timed out")
+            clock[0] += 4.0
+            yield b"F" * 4096
+
+    fake_api = StallThenStreamAPI()
+    recorder, _ = _manual_recorder(monkeypatch, tmp_path, fake_api)
+    recorder.duration = 10
+
+    result = recorder.start_recording("creator", "123")
+
+    assert result["recorded_seconds"] == pytest.approx(4.0)
+    assert result["duration_reached"] is False
+
+
+def test_early_abort_leaves_sidecar_unfinished_for_merge(monkeypatch, tmp_path):
+    class ManyHiccupsAPI(FakeRecordingTikTokAPI):
+        def __init__(self):
+            super().__init__(["https://cdn.example/a.flv"], [True] * 20)
+            self.attempt = 0
+
+        def download_flv_stream(self, live_url):
+            self.flv_downloads.append(live_url)
+            self.attempt += 1
+            if self.attempt == 1:
+                yield b"F" * 4096
+            raise CurlTimeout("curl: (28) timed out")
+
+    fake_api = ManyHiccupsAPI()
+    recorder, _ = _manual_recorder(monkeypatch, tmp_path, fake_api)
+    monkeypatch.setattr(tiktok_recorder.time, "sleep", lambda s: None)
+
+    recorder.start_recording("creator", "123")
+
+    sidecars = list(tmp_path.glob("*.session.json"))
+    assert len(sidecars) == 1
+    data = json.loads(sidecars[0].read_text())
+    assert data["finished"] is False
+    assert data["duration_reached"] is False
+

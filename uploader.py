@@ -508,13 +508,17 @@ def main():
         state = load_state()
         # Drop raw duplicates first (converted sibling wins), as before.
         filtered = []
+        ready_set = set(ready)
         for path in ready:
             if path.name.endswith("_flv.mp4"):
                 sibling = path.with_name(path.name[:-8] + ".mp4")
-                if sibling.exists():
+                if sibling in ready_set:
                     log(f"skipping raw duplicate {path.name} "
                         f"(converted {sibling.name} exists), deleting raw")
                     path.unlink(missing_ok=True)
+                    continue
+                if sibling.exists():
+                    # Conversion to sibling .mp4 is still in progress; wait.
                     continue
             filtered.append(path)
         for paths, complete in group_fragments(filtered):
