@@ -1,0 +1,12 @@
+[Unit]
+Description=Pax local keepalive guard (TikTok recorder + Catatin)
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /home/hatch/workspace/local-guard/guard.sh
+WorkingDirectory=/home/hatch/workspace/local-guard
+TimeoutStartSec=300
+# Guard scripts start detached daemons (recorders/uploader/Catatin);
+# default control-group kill would terminate them when this oneshot ends.
+KillMode=process

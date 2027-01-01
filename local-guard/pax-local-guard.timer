@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Pax local keepalive guard every 60 seconds
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=pax-local-guard.service
+
+[Install]
+WantedBy=default.target
